@@ -1,21 +1,18 @@
 name: Binary Symbol Diff
 
-# Dumps hook-relevant symbols (classes / RPCs / flags / methods) from a new
-# decrypted Spotify IPA and diffs them against the committed rolling baseline
-# (Symbols/baseline-*.txt). Reports CRITICAL findings when classes the tweak
-# hooks vanish (those hooks silently stop working) and HIGH findings when
-# ad/Premium-relevant RPCs change (the FetchMessage/pendragon class of
-# breakage). Run this on every new Spotify release BEFORE shipping a build.
+# Compare hook-relevant Spotify symbols against the committed baseline.
+# The analysis job is read-only. Updating a baseline is isolated in a
+# separate job with contents: write and runs only when explicitly requested.
 
 on:
   workflow_dispatch:
     inputs:
       ipa_url:
-        description: "URL to a DECRYPTED Spotify IPA"
+        description: "URL to a decrypted Spotify IPA (HTTPS only)"
         required: true
         type: string
       refresh_baseline:
-        description: "Also refresh Symbols/baseline-*.txt with the new dump (branch: diff-baseline-<version>)"
+        description: "Create a branch with the new symbol baseline"
         default: "false"
         required: false
         type: choice
@@ -24,11 +21,13 @@ on:
           - "true"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   diff:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -51,77 +50,123 @@ PY
             --output spotify.ipa -- "$IPA_URL"
           file_type=$(file --mime-type -b spotify.ipa)
           [ "$file_type" = "application/zip" ] || {
-            echo "::error::Not a valid IPA: $file_type"; exit 1; }
+            echo "::error::Not a valid IPA: $file_type"
+            exit 1
+          }
 
-      - name: Extract Spotify version
+      - name: Extract and validate Spotify version
         id: ver
+        shell: bash
         run: |
+          set -euo pipefail
           sudo apt-get install -y libplist-utils >/dev/null 2>&1 || true
           SPOT_VERSION=$(unzip -p spotify.ipa 'Payload/Spotify.app/Info.plist' \
-              | plutil -extract CFBundleShortVersionString raw - 2>/dev/null \
-              || echo "unknown")
+            | plutil -extract CFBundleShortVersionString raw - 2>/dev/null || true)
+          if [[ ! "$SPOT_VERSION" =~ ^[0-9]+(\.[0-9]+){1,3}$ ]]; then
+            echo "::error::Spotify version is missing or invalid: $SPOT_VERSION"
+            exit 1
+          fi
           echo "version=$SPOT_VERSION" >> "$GITHUB_OUTPUT"
           echo "Spotify version: $SPOT_VERSION"
 
       - name: Dump symbols
+        env:
+          SPOT_VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          python3 Scripts/dump-spotify-symbols.py spotify.ipa -o "dump-${{ steps.ver.outputs.version }}.txt"
+          set -euo pipefail
+          python3 Scripts/dump-spotify-symbols.py spotify.ipa -o "dump-${SPOT_VERSION}.txt"
 
       - name: Pick baseline
         id: baseline
         run: |
-          # Latest committed baseline by version sort; fall back to the only one.
-          BASE=$(ls Symbols/baseline-*.txt 2>/dev/null | sort -V | tail -1)
+          set -euo pipefail
+          BASE=$(find Symbols -maxdepth 1 -type f -name 'baseline-*.txt' -print | sort -V | tail -1)
           if [ -z "$BASE" ]; then
-            echo "::error::No Symbols/baseline-*.txt committed"; exit 1
+            echo "::error::No Symbols/baseline-*.txt committed"
+            exit 1
           fi
           echo "path=$BASE" >> "$GITHUB_OUTPUT"
           echo "Baseline: $BASE"
 
       - name: Diff against baseline
         id: diff
-        continue-on-error: true   # exit 3 = CRITICAL findings; still upload the report
+        continue-on-error: true
+        env:
+          SPOT_VERSION: ${{ steps.ver.outputs.version }}
+          BASELINE_PATH: ${{ steps.baseline.outputs.path }}
         run: |
           set +e
-          python3 Scripts/diff-symbol-dumps.py "${{ steps.baseline.outputs.path }}" \
-            "dump-${{ steps.ver.outputs.version }}.txt" \
+          python3 Scripts/diff-symbol-dumps.py "$BASELINE_PATH" \
+            "dump-${SPOT_VERSION}.txt" \
             --tweak-sources Sources/EeveeSpotify \
-            -o "report-${{ steps.ver.outputs.version }}.md"
+            -o "report-${SPOT_VERSION}.md"
           code=$?
           echo "exit_code=$code" >> "$GITHUB_OUTPUT"
           if [ "$code" -eq 3 ]; then
-            echo "::error::CRITICAL: hooked classes missing from the new binary — hooks will silently stop working. Read the report artifact."
+            echo "::error::CRITICAL: hooked classes are missing from the new binary. Review the report artifact."
           fi
           exit 0
 
-      - name: Upload dump + report
+      - name: Upload dump and report
         uses: actions/upload-artifact@v4
         with:
-          name: symbol-diff-${{ steps.ver.outputs.version }}
+          name: symbol-diff-output
           path: |
             dump-${{ steps.ver.outputs.version }}.txt
             report-${{ steps.ver.outputs.version }}.md
           if-no-files-found: error
+          retention-days: 7
 
       - name: Print report summary
+        env:
+          SPOT_VERSION: ${{ steps.ver.outputs.version }}
         run: |
           {
-            echo "### Spotify ${{ steps.ver.outputs.version }} vs baseline"
-            echo '```'
-            head -40 "report-${{ steps.ver.outputs.version }}.md"
-            echo '```'
+            echo "### Spotify ${SPOT_VERSION} vs baseline"
+            echo ' ```'
+            head -40 "report-${SPOT_VERSION}.md"
+            echo ' ```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Refresh baseline branch
-        if: ${{ inputs.refresh_baseline == 'true' }}
+  refresh-baseline:
+    if: ${{ inputs.refresh_baseline == 'true' }}
+    needs: diff
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download symbol dump
+        uses: actions/download-artifact@v4
+        with:
+          name: symbol-diff-output
+          path: artifacts
+
+      - name: Create a baseline branch
+        shell: bash
+        env:
+          SPOT_VERSION: ${{ needs.diff.outputs.version }}
         run: |
-          SPOT="${{ steps.ver.outputs.version }}"
+          set -euo pipefail
+          if [[ ! "$SPOT_VERSION" =~ ^[0-9]+(\.[0-9]+){1,3}$ ]]; then
+            echo "::error::Refusing invalid Spotify version for branch creation."
+            exit 1
+          fi
+          test -s "artifacts/dump-${SPOT_VERSION}.txt"
+          BRANCH="diff-baseline-${SPOT_VERSION}"
+          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
+            echo "::error::Branch $BRANCH already exists; review it rather than overwriting it."
+            exit 1
+          fi
           git config user.name "eevee-baseline-bot"
           git config user.email "actions@users.noreply.github.com"
-          git checkout -b "diff-baseline-${SPOT}"
-          cp "dump-${SPOT}.txt" "Symbols/baseline-${SPOT}.txt"
-          # keep only the newest 3 baselines to avoid unbounded growth
-          ls -t Symbols/baseline-*.txt 2>/dev/null | sort -V | head -n -3 | xargs -r rm -f
+          git checkout -b "$BRANCH"
+          cp "artifacts/dump-${SPOT_VERSION}.txt" "Symbols/baseline-${SPOT_VERSION}.txt"
+          while IFS= read -r old_file; do
+            [ -n "$old_file" ] && rm -f "$old_file"
+          done < <(find Symbols -maxdepth 1 -type f -name 'baseline-*.txt' -print | sort -V | head -n -3)
           git add Symbols/
-          git commit -m "Add symbol baseline for Spotify ${SPOT}"
-          git push origin "diff-baseline-${SPOT}"
+          git commit -m "Add symbol baseline for Spotify ${SPOT_VERSION}"
+          git push origin "$BRANCH"
