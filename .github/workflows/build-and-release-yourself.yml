@@ -50,7 +50,7 @@ jobs:
           IPA_URL: ${{ inputs.ipa_url }}
         run: |
           set -euo pipefail
-          python3 - "${v}" <<'PY'
+          python3 - "$IPA_URL" <<'PY'
 import sys
 from urllib.parse import urlsplit
 
@@ -72,7 +72,7 @@ PY
           TWEAK_URL: ${{ inputs.tweak_url }}
         run: |
           set -euo pipefail
-          python3 - "${v}" <<'PY'
+          python3 - "$TWEAK_URL" <<'PY'
 import sys
 from urllib.parse import urlsplit
 
