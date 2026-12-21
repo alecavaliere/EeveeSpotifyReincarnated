@@ -51,13 +51,13 @@ jobs:
         run: |
           set -euo pipefail
           python3 - "$IPA_URL" <<'PY'
-import sys
-from urllib.parse import urlsplit
+          import sys
+          from urllib.parse import urlsplit
 
-url = urlsplit(sys.argv[1])
-if url.scheme != "https" or not url.hostname or url.username or url.password:
-    raise SystemExit("Only HTTPS URLs with a valid hostname are accepted.")
-PY
+          url = urlsplit(sys.argv[1])
+          if url.scheme != "https" or not url.hostname or url.username or url.password:
+              raise SystemExit("Only HTTPS URLs with a valid hostname are accepted.")
+          PY
           curl --proto '=https' --proto-redir '=https' --location --fail --show-error \
             --output "$GITHUB_WORKSPACE/spotify.ipa" -- "$IPA_URL"
           file_type=$(file --mime-type -b "$GITHUB_WORKSPACE/spotify.ipa")
@@ -73,13 +73,13 @@ PY
         run: |
           set -euo pipefail
           python3 - "$TWEAK_URL" <<'PY'
-import sys
-from urllib.parse import urlsplit
+          import sys
+          from urllib.parse import urlsplit
 
-url = urlsplit(sys.argv[1])
-if url.scheme != "https" or not url.hostname or url.username or url.password:
-    raise SystemExit("Only HTTPS URLs with a valid hostname are accepted.")
-PY
+          url = urlsplit(sys.argv[1])
+          if url.scheme != "https" or not url.hostname or url.username or url.password:
+              raise SystemExit("Only HTTPS URLs with a valid hostname are accepted.")
+          PY
           curl --proto '=https' --proto-redir '=https' --location --fail --show-error \
             --output "$GITHUB_WORKSPACE/eevee.deb" -- "$TWEAK_URL"
           file_type=$(file --mime-type -b "$GITHUB_WORKSPACE/eevee.deb")
