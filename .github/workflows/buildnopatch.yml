@@ -1,5 +1,8 @@
 name: Build IPA (NO PATCH)
 
+permissions:
+  contents: read
+
 on:
   workflow_dispatch:
     inputs:
